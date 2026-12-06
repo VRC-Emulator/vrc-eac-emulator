@@ -28,9 +28,22 @@ void websocket_server::run_server(int port) {
 	hv::WebSocketService service;
 	service.onopen = [&](const WebSocketChannelPtr& channel, const HttpRequestPtr& req) {
 		PLOGD.printf("A connection established");
+		std::vector<WebSocketChannelPtr> stale_channels;
 		{
 			std::lock_guard lock(channels_mutex);
+			stale_channels.swap(channels);
+			{
+				std::lock_guard send_lock(send_mutex);
+				send_queued_packets.clear();
+			}
+			if (!stale_channels.empty()) {
+				std::lock_guard receive_lock(receive_mutex);
+				receive_queued_packets.clear();
+			}
 			channels.push_back(channel);
+		}
+		for (auto& old : stale_channels) {
+			old->close();
 		}
 
 		has_active_connection = true;

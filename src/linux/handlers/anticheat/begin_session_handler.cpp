@@ -4,7 +4,6 @@
 
 #include "../../eos/eos_anticheat.h"
 #include "../../eos/eos_platform.h"
-#include "../notification/notify_message_to_server_handler.h"
 
 void begin_session_handler::handle(std::shared_ptr<packet> packet) {
 	auto begin_session = std::static_pointer_cast<begin_session_packet>(packet);

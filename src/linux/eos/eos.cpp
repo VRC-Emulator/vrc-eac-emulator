@@ -7,6 +7,9 @@
 
 bool initialized = false;
 void eos::initialize(EOS_InitializeOptions const& options) {
+	if (initialized) {
+		return;
+	}
 	typedef EOS_EResult(EOS_CALL* EOS_Initialize)(EOS_InitializeOptions const*);
 	static auto eos_initialize = reinterpret_cast<EOS_Initialize>(eos_utils::get_eos_proc_addr("EOS_Initialize"));
 	if (!eos_initialize) {

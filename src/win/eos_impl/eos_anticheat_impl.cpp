@@ -1,5 +1,4 @@
 #include "../emulator_client.h"
-#include "../handler/handlers/client_packet_handler.h"
 #include "eos_anticheat_impl.h"
 #include "base64.hpp"
 #include "common/eos/eos_anticheat_types.h"
@@ -91,10 +90,6 @@ void recreate_anticheat_session_if_needed() {
 	auto end_packet = std::make_shared<end_session_packet>();
 	end_packet->options.ApiVersion = EOS_ANTICHEATCLIENT_ENDSESSION_API_LATEST;
 	emulator_client::get_instance()->send_packet(end_packet);
-
-	// The outbound AntiCheat transport is armed by AddNotifyMessageToServer before the
-	// session starts during normal startup, so preserve that ordering during replay.
-	client_packet_handler::replay_notify_message_to_server_bindings();
 
 	auto begin_packet = std::make_shared<begin_session_packet>();
 	begin_packet->api_version = api_version;

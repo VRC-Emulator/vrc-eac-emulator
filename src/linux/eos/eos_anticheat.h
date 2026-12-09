@@ -10,5 +10,7 @@ public:
 
 	static EOS_NotificationId add_notify_message_to_server(EOS_HAntiCheatClient handle, EOS_AntiCheatClient_AddNotifyMessageToServerOptions const& options, void* client_data, EOS_AntiCheatClient_OnMessageToServerCallback notification_fn);
 
+	static void remove_notify_message_to_server(EOS_HAntiCheatClient handle, EOS_NotificationId notification_id);
+
 	static void receive_message_from_server(EOS_HAntiCheatClient handle, EOS_AntiCheatClient_ReceiveMessageFromServerOptions const& options);
 };

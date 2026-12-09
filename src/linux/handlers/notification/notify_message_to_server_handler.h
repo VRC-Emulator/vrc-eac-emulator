@@ -7,10 +7,9 @@
 
 namespace anticheat_notification {
 	// EOS_AntiCheatClient_BeginSession refuses to start without the outbound
-	// transport, so bind it once even if the client has not asked for it yet.
+	// transport, so bind it once per AntiCheatClient handle even if the client
+	// has not asked for it yet.
 	void ensure_message_to_server_bound(EOS_HAntiCheatClient handle, int32_t api_version);
-
-	void clear_message_to_server_bound();
 }
 
 class notify_message_to_server_handler {

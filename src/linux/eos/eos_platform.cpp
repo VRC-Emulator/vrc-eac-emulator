@@ -13,6 +13,9 @@ namespace {
 }
 
 void eos_platform::create_platform(EOS_Platform_Options const& options) {
+	if (is_platform_created()) {
+		return;
+	}
 	typedef EOS_HPlatform (EOS_CALL*EOS_Platform_Create)(EOS_Platform_Options const*);
 	static auto eos_create_platform = reinterpret_cast<EOS_Platform_Create>(
 		eos_utils::get_eos_proc_addr("EOS_Platform_Create"));

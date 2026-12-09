@@ -12,20 +12,32 @@ DummyEOS_Connect_AddNotifyAuthExpiration(EOS_HConnect handle, void* options, voi
 }
 
 EOS_DECLARE_FUNC(EOS_NotificationId)
-DummyEOS_AntiCheatClient_AddNotifyMessageToServer(EOS_HConnect handle, const EOS_AntiCheatClient_AddNotifyMessageToServerOptions* options, void* clientData, const EOS_AntiCheatClient_OnMessageToServerCallback notificationFn) {
-	std::shared_ptr<notify_message_to_server_packet> packet = std::make_shared<notify_message_to_server_packet>();
-	packet->options.ApiVersion = options->ApiVersion;
-	packet->require_bind = true;
-	emulator_client::get_instance()->send_packet(packet);
+DummyEOS_AntiCheatClient_AddNotifyMessageToServer(EOS_HAntiCheatClient handle, const EOS_AntiCheatClient_AddNotifyMessageToServerOptions* options, void* clientData, const EOS_AntiCheatClient_OnMessageToServerCallback notificationFn) {
+	if (!options || !notificationFn) {
+		return 0;
+	}
 
 	notify_message_to_server_callback callback{};
 	callback.options = *options;
 	callback.client_data = clientData;
 	callback.notification_fn = notificationFn;
-	client_packet_handler::add_notify_message_to_server(callback);
+	auto notification_id = client_packet_handler::add_notify_message_to_server(callback);
+
+	if (auto* client = emulator_client::get_instance()) {
+		auto packet = std::make_shared<notify_message_to_server_packet>();
+		packet->options.ApiVersion = options->ApiVersion;
+		packet->require_bind = true;
+		client->send_packet(packet);
+	}
 
 	PLOGI.printf("EOS_AntiCheatClient_AddNotifyMessageToServer handled");
-	return 0xdeadbeef;
+	return notification_id;
+}
+
+EOS_DECLARE_FUNC(void)
+DummyEOS_AntiCheatClient_RemoveNotifyMessageToServer(EOS_HAntiCheatClient handle, EOS_NotificationId notificationId) {
+	client_packet_handler::remove_notify_message_to_server(notificationId);
+	PLOGI.printf("EOS_AntiCheatClient_RemoveNotifyMessageToServer handled");
 }
 
 EOS_DECLARE_FUNC(EOS_NotificationId)

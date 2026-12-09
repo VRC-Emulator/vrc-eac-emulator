@@ -11,7 +11,7 @@ EOS_EResult eos_anticheat::begin_session(EOS_HAntiCheatClient handle, EOS_AntiCh
 		eos_utils::get_eos_proc_addr("EOS_AntiCheatClient_BeginSession"));
 	if (!eos_anticheat_client_begin_session) {
 		PLOGF.printf("Could not resolve EOS_AntiCheatClient_BeginSession");
-		return 0;
+		return -1;
 	}
 
 	// UnityMain is hooked, so the game never reaches its own
@@ -29,11 +29,8 @@ EOS_EResult eos_anticheat::end_session(EOS_HAntiCheatClient handle, EOS_AntiChea
 		eos_utils::get_eos_proc_addr("EOS_AntiCheatClient_EndSession"));
 	if (!eos_anticheat_client_end_session) {
 		PLOGF.printf("Could not resolve EOS_AntiCheatClient_EndSession");
-		return 0;
+		return -1;
 	}
-
-	// The callback gets cleared when the session ends
-	anticheat_notification::clear_message_to_server_bound();
 
 	return eos_anticheat_client_end_session(handle, &options);
 }
@@ -48,6 +45,18 @@ EOS_NotificationId eos_anticheat::add_notify_message_to_server(EOS_HAntiCheatCli
 	}
 
 	return eos_anticheat_client_add_notify_message_to_server(handle, &options, client_data, notification_fn);
+}
+
+void eos_anticheat::remove_notify_message_to_server(EOS_HAntiCheatClient handle, EOS_NotificationId notification_id) {
+	typedef void (EOS_CALL*EOS_AntiCheatClient_RemoveNotifyMessageToServer)(EOS_HAntiCheatClient, EOS_NotificationId);
+	static auto eos_anticheat_client_remove_notify_message_to_server = reinterpret_cast<EOS_AntiCheatClient_RemoveNotifyMessageToServer>(
+		eos_utils::get_eos_proc_addr("EOS_AntiCheatClient_RemoveNotifyMessageToServer"));
+	if (!eos_anticheat_client_remove_notify_message_to_server) {
+		PLOGF.printf("Could not resolve EOS_AntiCheatClient_RemoveNotifyMessageToServer");
+		return;
+	}
+
+	eos_anticheat_client_remove_notify_message_to_server(handle, notification_id);
 }
 
 void eos_anticheat::receive_message_from_server(EOS_HAntiCheatClient handle, EOS_AntiCheatClient_ReceiveMessageFromServerOptions const& options) {

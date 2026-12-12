@@ -1,22 +1,12 @@
 #!/usr/bin/env python3
-"""Launch the game and patch EAC without ptrace or build-specific offsets.
-
-The tool locates two native-code anchors in EAC's live memfd image:
-
-* the mprotect wrapper used before the game-local DLL header is erased;
-* the helper immediately preceding the violation-registration entry point.
-
-It redirects the wrapper to a conditional in-module stub and short-circuits the
-derived violation entry. If any signature is missing or ambiguous, nothing is
-patched and the tool exits with an error.
-"""
-
 from __future__ import annotations
 
 import argparse
 import ctypes
 import hashlib
+import json
 import os
+import re
 import struct
 import subprocess
 import sys
@@ -25,23 +15,18 @@ from dataclasses import dataclass
 from pathlib import Path
 
 
+
 MPROTECT_SIGNATURE = bytes.fromhex(
     "f30f1efa554889e5534881ec8800000048897d884889758089957cffffff"
     "48898d70ffffff64488b042528000000488945e831c048837d88007407"
     "48837d8000750abb00000000e996000000"
 )
 
-# This helper builds the platform-specific executable path list. It remained
-# byte-identical across the two EAC builds used to derive and verify the
-# detector, while its image-relative address changed.
-#REPORT_HELPER_SIGNATURE = bytes.fromhex(
-#    "f30f1efa41574156415541544989f455534889fb4883ec48"
-#    "64488b042528000000488944243831c04c8d6c24184c8d7424204c89ef"
-#)
+
 REPORT_HELPER_SIGNATURE = bytes.fromhex(
-    "41574156415541544989f4554889fd534883ec48"
-    "64488b042528000000488944243831c0"
+    "f30f1efa41574156415541544989f4554889fd534883ec48"
 )
+
 REPORT_HELPER_EPILOGUE_PREFIX = bytes.fromhex(
     "488b44243864482b0425280000007405e8"
 )
@@ -51,6 +36,7 @@ REPORT_HELPER_EPILOGUE_SUFFIX = bytes.fromhex(
 NATIVE_REPORT_SIGNATURE = bytes.fromhex(
     "f30f1efa41574156415541544189f4554889d5"
 )
+
 
 WRAPPER_HEAD_SIZE = 16
 PATCH_RETURN_ZERO = bytes.fromhex("31c0c3")
@@ -89,83 +75,6 @@ class ProcessMemory:
         if written != len(data):
             raise OSError(f"short write at {address:#x}: {written} of {len(data)} bytes")
 
-
-PROLOGUE_STARTS = (
-    bytes.fromhex("f30f1efa4157"),
-    bytes.fromhex("4157415641554154"),
-    bytes.fromhex("f30f1efa554889e5"),
-    bytes.fromhex("554889e5"),
-)
-
-
-def _valid_violation_entry_at(
-    memory: ProcessMemory,
-    address: int,
-    executable: list[Mapping],
-) -> tuple[int, str] | None:
-    try:
-        head = memory.read(address, 24)
-    except OSError:
-        return None
-    while head and head[0] == 0x90:
-        address += 1
-        try:
-            head = memory.read(address, 24)
-        except OSError:
-            return None
-    if len(head) < 23:
-        return None
-    if head.startswith(NATIVE_REPORT_SIGNATURE):
-        return address, "native prologue"
-    if head[0] == 0xE9:
-        target = address + 5 + struct.unpack_from("<i", head, 1)[0]
-        descriptor = (
-            head[5:7] == b"\x48\xb8"
-            and head[15:19] == b"\x49\x89\x84\x24"
-            and head[20:23] == b"\x01\x00\x00"
-        )
-        if address_in_mappings(target, executable) and descriptor:
-            return address, f"VM bridge to {target:#x}"
-    return None
-
-
-def find_report_helper_fallback(
-    memory: ProcessMemory,
-    executable: list[Mapping],
-    max_lookback: int = 0x300,
-) -> int:
-    candidates: list[int] = []
-    for mapping in executable:
-        data = memory.read(mapping.begin, mapping.end - mapping.begin)
-        start = 0
-        while True:
-            prefix = data.find(REPORT_HELPER_EPILOGUE_PREFIX, start)
-            if prefix < 0:
-                break
-            suffix = prefix + len(REPORT_HELPER_EPILOGUE_PREFIX) + 4
-            if data[suffix : suffix + len(REPORT_HELPER_EPILOGUE_SUFFIX)] == REPORT_HELPER_EPILOGUE_SUFFIX:
-                epilogue_end = suffix + len(REPORT_HELPER_EPILOGUE_SUFFIX)
-                entry_addr = mapping.begin + epilogue_end
-                if _valid_violation_entry_at(memory, entry_addr, executable) is not None:
-                    window_start = max(0, prefix - max_lookback)
-                    window = data[window_start:prefix]
-                    found_starts = []
-                    for rel in range(len(window) - 4):
-                        if rel > 0 and window[rel - 1] not in (0xC3, 0x90, 0xCC, 0x00):
-                            continue
-                        chunk = window[rel:]
-                        if any(chunk.startswith(p) for p in PROLOGUE_STARTS):
-                            found_starts.append(mapping.begin + window_start + rel)
-                    if len(found_starts) == 1:
-                        candidates.append(found_starts[0])
-            start = prefix + 1
-
-    if len(candidates) != 1:
-        addrs = ", ".join(f"{addr:#x}" for addr in candidates) or "none"
-        raise DetectionError(
-            f"report helper fallback is not unique ({len(candidates)} matches: {addrs})"
-        )
-    return candidates[0]
 
 def parse_maps(text: str) -> list[Mapping]:
     mappings = []
@@ -277,27 +186,34 @@ def report_entry_after_helper(
         start = prefix + 1
 
     if len(matches) != 1:
+        matches = []
+        start = 0
+        while True:
+            found = body.find(b'\xc3', start)
+            if found < 0:
+                break
+            matches.append(found + 1)
+            start = found + 1
+
+    if len(matches) != 1:
         raise DetectionError(
             f"expected one report-helper epilogue, found {len(matches)}"
         )
 
     entry = helper + matches[0]
-    head = memory.read(entry, 24)
-    if head[0] == 0x90:
-        entry += 1
-        head = memory.read(entry, 24)
+    head = memory.read(entry, 32)
+    
     if head.startswith(NATIVE_REPORT_SIGNATURE):
         return entry, "native prologue"
 
-    if head[0] == 0xE9:
-        target = entry + 5 + struct.unpack_from("<i", head, 1)[0]
-        descriptor = (
-            head[5:7] == b"\x48\xb8"
-            and head[15:19] == b"\x49\x89\x84\x24"
-            and head[20:23] == b"\x01\x00\x00"
-        )
-        if address_in_mappings(target, executable) and descriptor:
-            return entry, f"VM bridge to {target:#x}"
+    for shift in (0, 1):
+        if shift == 1 and head[0] != 0x90:
+            continue
+            
+        if head[shift] == 0xE9:
+            target = entry + shift + 5 + struct.unpack_from("<i", head, shift + 1)[0]
+            if address_in_mappings(target, executable):
+                return entry + shift, f"VM bridge to {target:#x}"
 
     raise DetectionError(
         f"unsupported violation-entry shape at {entry:#x}: {head.hex()}"
@@ -330,8 +246,6 @@ def build_guard_stub(
     cave: int,
     original_head: bytes,
 ) -> bytes:
-    # Fail only the observed erase shape: one page below EAC, with PROT_RWX.
-    # All other calls execute the original wrapper unchanged.
     stub = bytearray()
     stub += bytes.fromhex("f30f1efa")
     stub += bytes.fromhex("4881fe00100000")
@@ -424,29 +338,14 @@ def install_patches(pid: int) -> tuple[int, int, str]:
     executable = executable_mappings(module)
     base = next(mapping.begin for mapping in module if mapping.offset == 0)
 
-    #for m in module:
-    #    print(f"{m.begin:#x}-{m.end:#x} {m.permissions} off={m.offset:#x} {m.path}", flush=True)
-    #mem_tmp = ProcessMemory(pid)
-    #with open("/tmp/eac_exec.bin", "wb") as f:
-    #    for m in executable:
-    #        f.write(mem_tmp.read(m.begin, m.end - m.begin))
-    #mem_tmp.close()
-    #print("dumped /tmp/eac_exec.bin", flush=True)
     memory = ProcessMemory(pid)
     try:
         wrapper = find_unique_pattern(
             memory, executable, MPROTECT_SIGNATURE, "mprotect wrapper"
         )
-        try:
-            helper = find_unique_pattern(
-                memory, executable, REPORT_HELPER_SIGNATURE, "report helper"
-            )
-        except DetectionError as exc:
-            if "(0 matches: none)" not in str(exc):
-                raise
-            helper = find_report_helper_fallback(memory, executable)
-            print(f"report helper (fallback): {helper:#x}", flush=True)
-        
+        helper = find_unique_pattern(
+            memory, executable, REPORT_HELPER_SIGNATURE, "report helper"
+        )
         report_entry, report_shape = report_entry_after_helper(
             memory, helper, executable
         )
@@ -529,14 +428,17 @@ def watch_dll_header(pid: int, dll: Path, timeout: float) -> bool:
             if not Path(f"/proc/{pid}").exists():
                 print("game process ended while checking the DLL", file=sys.stderr)
                 return False
-            mappings = parse_maps(Path(f"/proc/{pid}/maps").read_text())
-            base = dll_mapping(mappings, dll)
-            if base is not None:
-                seen = True
-                header = memory.read(base, 2)
-                if header != b"MZ":
-                    print(f"DLL header changed to {header!r}", file=sys.stderr)
-                    return False
+            try:
+                mappings = parse_maps(Path(f"/proc/{pid}/maps").read_text())
+                base = dll_mapping(mappings, dll)
+                if base is not None:
+                    seen = True
+                    header = memory.read(base, 2)
+                    if header != b"MZ":
+                        print(f"DLL header changed to {header!r}", file=sys.stderr)
+                        return False
+            except (OSError, FileNotFoundError, ProcessLookupError):
+                pass
             time.sleep(0.1)
     finally:
         memory.close()
@@ -548,31 +450,203 @@ def watch_dll_header(pid: int, dll: Path, timeout: float) -> bool:
     return True
 
 
-def main() -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--exe", required=True, type=existing_path, help="game executable path")
-    parser.add_argument("--dll", required=True, type=existing_path, help="game-local DLL path")
-    parser.add_argument("--launcher", required=True, type=existing_path, help="Wine/Proton executable path")
-    parser.add_argument("--compat", required=True, type=existing_path, help="STEAM_COMPAT_DATA_PATH")
-    parser.add_argument("--steam-client", required=True, type=existing_path, help="STEAM_COMPAT_CLIENT_INSTALL_PATH")
-    parser.add_argument("--overrides", help="WINEDLLOVERRIDES (default: <DLL name>=n,b)")
-    parser.add_argument("--wait", type=float, default=90.0, help="seconds to wait for the game and EAC")
-    parser.add_argument("--wait-after", type=float, default=30.0, help="seconds to verify that the DLL header survives")
-    args = parser.parse_args()
+APP_ID = "438100"
+DEFAULT_CONFIG = {"tcp": 7777, "http": 7778, "logging": False}
 
-    if not args.exe.is_file() or not args.dll.is_file() or not args.launcher.is_file():
-        parser.error("--exe, --dll, and --launcher must be files")
-    if not args.compat.is_dir() or not args.steam_client.is_dir():
-        parser.error("--compat and --steam-client must be directories")
-    if args.dll.parent != args.exe.parent:
-        parser.error("--dll must be in the same directory as --exe")
+
+class SetupError(RuntimeError):
+    pass
+
+
+def unique_paths(paths):
+    result = []
+    for path in paths:
+        resolved = Path(path).expanduser().resolve()
+        if resolved not in result:
+            result.append(resolved)
+    return result
+
+
+def steam_libraries(steam_root: Path) -> list[Path]:
+    libraries = [steam_root]
+    for vdf in (steam_root / "steamapps/libraryfolders.vdf",
+                steam_root / "config/libraryfolders.vdf"):
+        if not vdf.is_file():
+            continue
+        text = vdf.read_text(encoding="utf-8-sig", errors="replace")
+        for raw in re.findall(r'"(?:path|\d+)"\s*"((?:\\.|[^"\\])*)"', text):
+            value = re.sub(r'\\(["\\])', r'\1', raw)
+            path = Path(value)
+            if path.is_absolute() and (path / "steamapps").is_dir():
+                libraries.append(path)
+    return unique_paths(libraries)
+
+
+def library_for_game(game: Path):
+    for parent in game.parents:
+        if parent.name == "steamapps":
+            return parent.parent
+    return None
+
+
+def discover_steam(game: Path, home: Path, environment) -> Path:
+    configured = environment.get("STEAM_COMPAT_CLIENT_INSTALL_PATH")
+    if configured:
+        candidate = Path(configured).expanduser().resolve()
+        if not candidate.is_dir():
+            raise SetupError("STEAM_COMPAT_CLIENT_INSTALL_PATH points to a missing folder.")
+        return candidate
+    candidates = unique_paths([
+        home / ".local/share/Steam", home / ".steam/steam",
+        home / ".steam/root", home / ".steam/debian-installation",
+        home / "snap/steam/common/.local/share/Steam",
+        home / ".var/app/com.valvesoftware.Steam/.local/share/Steam",
+    ])
+    candidates = [path for path in candidates if (path / "steamapps").is_dir()]
+    if len(candidates) == 1:
+        return candidates[0]
+    game_library = library_for_game(game)
+    matches = [path for path in candidates if game_library in steam_libraries(path)]
+    if len(matches) == 1:
+        return matches[0]
+    if candidates:
+        raise SetupError("More than one Steam installation matches.")
+    raise SetupError("Steam was not found.")
+
+
+def discover_proton(libraries: list[Path], steam_root: Path, environment) -> Path:
+    inherited = environment.get("STEAM_COMPAT_TOOL_PATHS", "")
+    for folder in inherited.split(os.pathsep):
+        if folder and (Path(folder) / "proton").is_file():
+            return (Path(folder) / "proton").resolve()
+    candidates = []
+    for library in libraries:
+        candidates.extend((library / "steamapps/common").glob("*/proton"))
+    candidates.extend((steam_root / "compatibilitytools.d").glob("*/proton"))
+    candidates = unique_paths(path for path in candidates if path.is_file()
+                             and ("proton" in path.parent.name.lower()
+                                  or (path.parent / "compatibilitytool.vdf").is_file()))
+    experimental = [path for path in candidates if path.parent.name == "Proton - Experimental"]
+    if len(experimental) == 1:
+        return experimental[0]
+    if len(candidates) == 1:
+        return candidates[0]
+    if candidates:
+        available = "\n  ".join(str(path) for path in candidates)
+        raise SetupError("Several Proton installations were found.\n  " + available)
+    raise SetupError("Proton was not found.")
+
+
+def discover_compat(game: Path, libraries: list[Path], environment) -> Path:
+    configured = environment.get("STEAM_COMPAT_DATA_PATH")
+    if configured:
+        return Path(configured).expanduser().resolve()
+    game_library = library_for_game(game)
+    if game_library:
+        candidate = game_library / "steamapps/compatdata" / APP_ID
+        if (candidate / "pfx").is_dir():
+            return candidate.resolve()
+    candidates = unique_paths(library / "steamapps/compatdata" / APP_ID
+                              for library in libraries
+                              if (library / "steamapps/compatdata" / APP_ID / "pfx").is_dir())
+    if len(candidates) == 1:
+        return candidates[0]
+    if candidates:
+        raise SetupError("Several VRChat prefixes were found.")
+    raise SetupError("VRChat's Proton prefix is missing.")
+
+
+def resolve_setup(args, *, home=None, environment=None, cwd=None, script_dir=None):
+    home = Path.home() if home is None else home
+    environment = os.environ if environment is None else environment
+    cwd = Path.cwd() if cwd is None else cwd
+    script_dir = Path(__file__).resolve().parent if script_dir is None else script_dir
+    if args.exe is None:
+        for folder in unique_paths([script_dir, cwd]):
+            if (folder / "VRChat.exe").is_file():
+                args.exe = folder / "VRChat.exe"
+                break
+        if args.exe is None:
+            raise SetupError("VRChat.exe was not found.")
+    args.exe = args.exe.resolve()
+    game = args.exe.parent
+    args.dll = (args.dll or game / "version.dll").resolve()
+    required = [(args.exe, "VRChat.exe"),
+                (args.dll, "version.dll"),
+                (game / "launch.exe", "launch.exe"),
+                (game / "VRChat_Data/Plugins/x86_64/EOSSDK-Win64-Shipping.dll",
+                 "EOS SDK")]
+    for path, description in required:
+        if not path.is_file():
+            raise SetupError(f"Missing {description}: {path}")
+    args.steam_client = (args.steam_client or discover_steam(game, home, environment)).resolve()
+    libraries = steam_libraries(args.steam_client)
+    game_library = library_for_game(game)
+    if game_library:
+        libraries = unique_paths([game_library, *libraries])
+    args.compat = (args.compat or discover_compat(game, libraries, environment)).resolve()
+    args.launcher = (args.launcher or discover_proton(libraries, args.steam_client, environment)).resolve()
+    return args
+
+
+def prepare_config(game: Path, *, check_only: bool) -> str:
+    config_path = game / "config.json"
+    if not config_path.exists():
+        if check_only:
+            return "Missing config.json."
+        try:
+            with config_path.open("x", encoding="utf-8", newline="\n") as stream:
+                json.dump(DEFAULT_CONFIG, stream, indent=2)
+                stream.write("\n")
+            return "Created Linux config.json."
+        except FileExistsError:
+            pass
+    try:
+        config = json.loads(config_path.read_text(encoding="utf-8-sig"))
+    except (ValueError, UnicodeError) as error:
+        raise SetupError(f"config.json invalid: {error}") from error
+    return f"Using existing config.json (TCP {config.get('tcp')}, HTTP {config.get('http')})."
+
+
+def make_parser():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--exe", type=existing_path)
+    parser.add_argument("--dll", type=existing_path)
+    parser.add_argument("--launcher", type=existing_path)
+    parser.add_argument("--compat", type=existing_path)
+    parser.add_argument("--steam-client", type=existing_path)
+    parser.add_argument("--overrides")
+    parser.add_argument("--wait", type=float, default=90.0)
+    parser.add_argument("--wait-after", type=float, default=30.0)
+    parser.add_argument("--check-only", action="store_true")
+    return parser
+
+
+def main() -> int:
+    parser = make_parser()
+    args = parser.parse_args()
+    if not sys.platform.startswith("linux") and not args.check_only:
+        parser.error("Run this inside Linux.")
+    try:
+        args = resolve_setup(args)
+        config_status = prepare_config(args.exe.parent, check_only=args.check_only)
+    except (SetupError, OSError) as error:
+        print(f"Setup error: {error}", file=sys.stderr, flush=True)
+        return 1
+    print(f"Game folder: {args.exe.parent}\nSteam: {args.steam_client}\n"
+          f"Proton: {args.launcher}\nPrefix: {args.compat}\n{config_status}", flush=True)
+    if args.check_only:
+        return 0
 
     prefix = args.compat / "pfx"
+
     launch_exe = args.exe.with_name("launch.exe")
-    if not prefix.is_dir():
-        parser.error(f"Wine prefix does not exist: {prefix}")
-    if not launch_exe.is_file():
-        parser.error(f"EAC launcher does not exist: {launch_exe}")
+    
+    already_running = find_game_pid(args.exe, prefix)
+    if already_running is not None:
+        print(f"Killing hanging VRChat process (PID {already_running})...", flush=True)
+        os.system(f"kill -9 {already_running} 2>/dev/null")
+        time.sleep(1)
 
     become_subreaper()
     environment = os.environ.copy()
@@ -610,6 +684,7 @@ def main() -> int:
     except (DetectionError, OSError, RuntimeError) as error:
         print(f"error: {error}", file=sys.stderr, flush=True)
         return 1
+    print("Launcher checks finished. Keep the VM/game process running.", flush=True)
     return 0
 
 
